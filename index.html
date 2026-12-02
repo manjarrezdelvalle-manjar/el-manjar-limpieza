@@ -30,7 +30,9 @@
       <button class="primario boton-grande" id="b-soy-empleado">🧹 Soy empleado</button>
       <p class="sutil" style="margin:6px 0 18px">Para reportar mi limpieza. La primera vez, Mario autoriza este teléfono.</p>
       <button class="secundario boton-grande" id="b-soy-supervisor">🔒 Soy supervisor</button>
-      <p class="sutil" style="margin:6px 0 0">Entrar con mi cuenta de Google para revisar limpiezas.</p>
+      <p class="sutil" style="margin:6px 0 18px">Entrar con mi cuenta de Google para revisar limpiezas.</p>
+      <button class="neutro boton-grande" id="b-soy-admin">📊 Soy administrador</button>
+      <p class="sutil" style="margin:6px 0 0">Ver el resumen y el historial sin modificar nada.</p>
     </div>
   </section>
 
@@ -170,13 +172,16 @@ C.$('#b-omitir').onclick = () => {
   entrarComoEmpleado();
 };
 
-// Ruta 2: supervisor (Google). Al entrar, onAuthStateChanged lo lleva a su panel.
-C.$('#b-soy-supervisor').onclick = async () => {
-  const b = C.$('#b-soy-supervisor'); b.disabled = true;
+// Rutas 2 y 3: supervisor o administrador (Google). Al entrar, onAuthStateChanged
+// lleva al panel, y el panel decide el papel según las listas de Firebase.
+async function entrarConGoogle(b) {
+  b.disabled = true;
   try { await signInWithPopup(auth, new GoogleAuthProvider()); }
   catch (e) { C.aviso(C.mensajeError(e), 'error'); }
   b.disabled = false;
-};
+}
+C.$('#b-soy-supervisor').onclick = () => entrarConGoogle(C.$('#b-soy-supervisor'));
+C.$('#b-soy-admin').onclick = () => entrarConGoogle(C.$('#b-soy-admin'));
 
 // Regresar a la pantalla inicial antes de pedir autorización.
 C.$('#b-volver-inicio').onclick = async () => {

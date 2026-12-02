@@ -38,7 +38,7 @@
   <section id="v-noautorizado" class="oculto">
     <div class="tarjeta centro">
       <h2>Cuenta no autorizada</h2>
-      <p>La cuenta <b id="t-correo"></b> no está registrada como supervisor.</p>
+      <p>La cuenta <b id="t-correo"></b> no está registrada como supervisor ni como administrador.</p>
       <button class="neutro" id="b-salir2">Usar otra cuenta</button>
       <div style="height:10px"></div>
       <a class="boton neutro" href="index.html">‹ Volver al inicio</a>
@@ -85,6 +85,17 @@ C.$('#pie').textContent = `Proyecto Firebase: ${projectId}`;
 C.sincronizarHora();
 
 let correo = null;
+let rol = null;              // 'supervisor' | 'admin' (solo lectura)
+const esLectura = () => rol === 'admin';
+function duracion(ms) {
+  if (ms == null || ms < 0) return '';
+  const min = Math.round(ms / 60000);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} h ${min % 60 ? (min % 60) + ' min' : ''}`.trim();
+  const d = Math.floor(h / 24);
+  return `${d} d${h % 24 ? ' ' + (h % 24) + ' h' : ''}`;
+}
 let empleados = [];          // [{id, nombre, tarea, activo, orden}]
 let pestana = 'revisar';
 let semanaVista = C.semanaDe(C.ahora());
@@ -109,18 +120,25 @@ onAuthStateChanged(auth, async (user) => {
   }
   correo = user.email;
   mostrar('cargando');
-  let autorizado = false;
-  try { autorizado = (await getDoc(doc(db, 'supervisores', correo))).exists(); } catch (_) {}
-  if (!autorizado) { C.$('#t-correo').textContent = correo; mostrar('v-noautorizado'); return; }
+  rol = null;
+  try { if ((await getDoc(doc(db, 'supervisores', correo))).exists()) rol = 'supervisor'; } catch (_) {}
+  if (!rol) { try { if ((await getDoc(doc(db, 'administradores', correo))).exists()) rol = 'admin'; } catch (_) {} }
+  if (!rol) { C.$('#t-correo').textContent = correo; mostrar('v-noautorizado'); return; }
 
-  C.$('#t-usuario').textContent = correo;
+  if (esLectura()) {
+    document.querySelector('.barra h1').textContent = 'Control de limpieza';
+    C.$('#t-usuario').textContent = `${correo} · Administrador (solo lectura)`;
+    document.querySelector('#pestanas [data-p=revisar]').firstChild.textContent = 'Pendientes ';
+  } else {
+    C.$('#t-usuario').textContent = correo;
+  }
   C.$('#b-salir').classList.remove('oculto');
   C.$('#pestanas').classList.remove('oculto');
   await cargarEmpleados();
   escucharPendientes();
   escucharTelefonos();
   irA('revisar');
-  limpiarFotosVencidas();  // en segundo plano
+  if (!esLectura()) limpiarFotosVencidas();  // en segundo plano (solo supervisores)
 });
 
 // ---------------- Pestañas ----------------
@@ -175,17 +193,20 @@ function etiquetasReporte(r) {
 function pintarPendientes() {
   const cont = C.$('#lista-revisar');
   let h = '';
-  if (empleados.length === 0) {
+  if (empleados.length === 0 && esLectura()) {
+    h += `<div class="tarjeta"><h3>No hay empleados registrados</h3>
+      <p class="sutil">El supervisor debe cargar la lista inicial desde su panel.</p></div>`;
+  } else if (empleados.length === 0) {
     h += `<div class="tarjeta"><h3>No hay empleados registrados</h3>
       <p class="sutil">Carga la lista inicial de San Mateo (Marlen, Fanny, Pedro, Said, Alexia y Ana).</p>
       <button class="primario boton-grande" id="b-iniciales">Cargar empleados</button></div>`;
   }
-  h += `<div class="tarjeta"><h2>Por revisar</h2>`;
+  h += `<div class="tarjeta"><h2>${esLectura() ? 'Pendientes de revisión' : 'Por revisar'}</h2>`;
   if (pendientes.length === 0) h += `<p class="sutil">No hay limpiezas pendientes de revisión.</p>`;
   pendientes.forEach(r => {
     h += `<div class="item tocable" data-id="${C.escapar(r.id)}">
       <div class="datos"><b>${C.escapar(r.empleadoNombre)}</b> · ${C.escapar(r.tarea)}
-        <div class="sutil">Semana ${C.rangoSemana(r.semana)} · enviado ${C.fechaHora(C.msDe(r.ultimoEnvio) || 0)}</div>
+        <div class="sutil">Semana ${C.rangoSemana(r.semana)} · enviado ${C.fechaHora(C.msDe(r.ultimoEnvio) || 0)} · esperando ${duracion(C.ahora() - (C.msDe(r.ultimoEnvio) || 0))}</div>
         <div class="etiquetas">${etiquetasReporte(r)}</div></div><span>›</span></div>`;
   });
   h += `</div>`;
@@ -239,7 +260,12 @@ async function abrirDetalle(repId) {
       <p class="sutil">Primer envío: ${C.fechaHora(C.msDe(r.creadoEn) || 0)}${r.intentos > 1 ? `<br>Último envío: ${C.fechaHora(ultimo)}` : ''}</p>
       <div class="fotos-grandes">${fotosHtml}</div>`;
 
-    if (r.estado === 'pendiente') {
+    if (r.estado !== 'pendiente' && r.revisadoEn) {
+      h += `<p class="sutil">Revisó: ${C.escapar(r.revisadoPor)} · ${C.fechaHora(C.msDe(r.revisadoEn))} · ${duracion(C.msDe(r.revisadoEn) - ultimo)} después del envío</p>`;
+    }
+    if (r.estado === 'pendiente' && esLectura()) {
+      h += `<p class="estado pendiente" style="display:block;padding:10px 12px">Pendiente de revisión del supervisor · esperando ${duracion(C.ahora() - ultimo)}</p>`;
+    } else if (r.estado === 'pendiente') {
       h += `<p><b>Revisa físicamente la limpieza antes de decidir.</b></p>
         <button class="primario boton-grande" id="b-aprobar">Aprobar</button>
         <div style="height:10px"></div>
@@ -250,13 +276,16 @@ async function abrirDetalle(repId) {
     }
 
     h += `<h3 style="margin-top:16px">Historial</h3><ul class="historial">`;
+    const envios = {};
+    eventos.forEach(e => { if (e.tipo === 'envio') envios[e.intento] = C.msDe(e.en); });
     eventos.forEach(e => {
       const cuando = C.fechaHora(C.msDe(e.en) || 0);
       if (e.tipo === 'envio') {
         const puntual = C.fueATiempo(C.msDe(e.en) || 0, r.semana);
         h += `<li>📷 ${e.intento === 1 ? 'Envío' : `Corrección ${e.intento - 1}`} · ${cuando} · ${e.numFotos} foto(s) · ${puntual ? 'a tiempo' : 'fuera de tiempo'}</li>`;
       } else {
-        h += `<li>${e.tipo === 'aprobado' ? '✅ Aprobado' : '❌ Rechazado'} · ${cuando} · ${C.escapar(e.por)}${e.motivo ? `<br><i>${C.escapar(e.motivo)}</i>` : ''}</li>`;
+        const tardo = envios[e.intento] != null ? ` · revisado ${duracion((C.msDe(e.en) || 0) - envios[e.intento])} después` : '';
+        h += `<li>${e.tipo === 'aprobado' ? '✅ Aprobado' : '❌ Rechazado'} · ${cuando} · ${C.escapar(e.por)}${tardo}${e.motivo ? `<br><i>${C.escapar(e.motivo)}</i>` : ''}</li>`;
       }
     });
     h += `</ul></div>`;
@@ -264,7 +293,7 @@ async function abrirDetalle(repId) {
 
     C.$('#b-volver').onclick = () => irA(pestana);
     cont.querySelectorAll('.fotos-grandes img').forEach(img => img.onclick = () => verFoto(img.src));
-    if (r.estado === 'pendiente') {
+    if (r.estado === 'pendiente' && !esLectura()) {
       C.$('#b-aprobar').onclick = () => revisar(repId, r, 'aprobado', null);
       C.$('#b-rechazar').onclick = () => {
         const m = C.$('#i-motivo').value.trim();
@@ -328,7 +357,10 @@ async function pintarSemana() {
       const e = empleados.find(x => x.id === id) || { nombre: r ? r.empleadoNombre : id, tarea: r ? r.tarea : '' };
       h += `<div class="item ${r ? 'tocable' : ''}" ${r ? `data-id="${C.escapar(r.id)}"` : ''}>
         <div class="datos"><b>${C.escapar(e.nombre)}</b> · ${C.escapar(r ? r.tarea : e.tarea)}
-        <div class="etiquetas">${r ? etiquetasReporte(r) : (vencida ? '<span class="estado falta">No entregado</span>' : '<span class="estado sin">Sin enviar</span>')}</div></div>
+        <div class="etiquetas">${r ? etiquetasReporte(r) : (vencida ? '<span class="estado falta">No entregado</span>' : '<span class="estado sin">Sin enviar</span>')}</div>
+        ${r ? `<div class="sutil">${r.estado === 'pendiente'
+            ? `Esperando revisión · ${duracion(C.ahora() - (C.msDe(r.ultimoEnvio) || 0))}`
+            : `Revisó ${C.escapar(r.revisadoPor || '')} · ${duracion((C.msDe(r.revisadoEn) || 0) - (C.msDe(r.ultimoEnvio) || 0))} después del envío`}</div>` : ''}</div>
         ${r ? '<span>›</span>' : ''}</div>`;
     });
     cont.innerHTML = h || `<p class="sutil">Sin registros.</p>`;
@@ -355,9 +387,14 @@ function pintarTelefonos() {
     .map(e => `<option value="${C.escapar(e.id)}">${C.escapar(e.nombre)}</option>`).join('');
 
   let h = `<div class="tarjeta"><h2>Solicitudes</h2>
-    <p class="sutil">Aprueba solo si tienes el teléfono enfrente y el código coincide.</p>`;
+    <p class="sutil">${esLectura() ? 'Teléfonos esperando la aprobación del supervisor.' : 'Aprueba solo si tienes el teléfono enfrente y el código coincide.'}</p>`;
   if (pend.length === 0) h += `<p class="sutil">No hay solicitudes.</p>`;
-  pend.forEach(t => {
+  if (esLectura()) {
+    pend.forEach(t => {
+      h += `<div class="item"><div class="datos">Dice llamarse: <b>${C.escapar(t.nombreIndicado)}</b>
+        <div class="sutil">${C.escapar(C.tipoTelefono(t.agente))} · ${C.fechaHora(C.msDe(t.creadoEn) || 0)} · esperando al supervisor</div></div></div>`;
+    });
+  } else pend.forEach(t => {
     h += `<div class="item" style="display:block">
       <div class="codigo" style="font-size:30px;margin:0">${C.escapar(t.codigo)}</div>
       <div>Dice llamarse: <b>${C.escapar(t.nombreIndicado)}</b></div>
@@ -371,11 +408,12 @@ function pintarTelefonos() {
   empleados.forEach(e => {
     aprob.filter(t => t.empleadoId === e.id).forEach(t => {
       h += `<div class="item"><div class="datos"><b>${C.escapar(e.nombre)}</b>
-        <div class="sutil">${C.escapar(C.tipoTelefono(t.agente))} · desde ${C.fechaHora(C.msDe(t.aprobadoEn) || 0)}</div></div>
-        <button class="neutro" data-revocar="${C.escapar(t.id)}">Quitar</button></div>`;
+        <div class="sutil">${C.escapar(C.tipoTelefono(t.agente))} · desde ${C.fechaHora(C.msDe(t.aprobadoEn) || 0)} · aprobó ${C.escapar(t.aprobadoPor || '')}</div></div>
+        ${esLectura() ? '' : `<button class="neutro" data-revocar="${C.escapar(t.id)}">Quitar</button>`}</div>`;
     });
   });
-  h += `<p class="sutil">Si un empleado cambia de teléfono o de navegador: que abra la app en el nuevo, apruébalo aquí y quita el anterior.</p></div>`;
+  if (!esLectura()) h += `<p class="sutil">Si un empleado cambia de teléfono o de navegador: que abra la app en el nuevo, apruébalo aquí y quita el anterior.</p>`;
+  h += `</div>`;
   cont.innerHTML = h;
 
   cont.querySelectorAll('[data-aprobar]').forEach(b => b.onclick = async () => {
