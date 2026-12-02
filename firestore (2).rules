@@ -1,0 +1,357 @@
+rules_version = '2';
+
+// =====================================================================
+//  El Manjar · Control de Limpieza — Reglas de seguridad de Firestore
+//  Proyecto: «El Manjar Limpieza» (NO usar en el proyecto del punto de venta)
+//
+//  Principios:
+//   - Nada es público: toda operación exige sesión de Firebase.
+//   - Empleados: sesión anónima + teléfono aprobado por un supervisor.
+//     El supervisor (no el empleado) decide a qué empleado pertenece el teléfono.
+//   - Supervisores: sesión con Google + correo en la colección `supervisores`
+//     (esa colección solo se edita desde la consola de Firebase).
+//   - Administradores: sesión con Google + correo en `administradores`.
+//     SOLO LECTURA: ninguna regla de escritura los incluye.
+//   - Las horas se toman del servidor (request.time), nunca del teléfono.
+//   - Reportes e historial no se pueden borrar desde la app.
+//   - Las fotos dejan de poder leerse 7 días después de enviarse.
+//
+//  Solo se usan funciones documentadas de Security Rules:
+//   Timestamp.toMillis(), String.split()/matches()/size(), string(),
+//   duration.value(), Map.keys()/diff(), List.hasOnly()/hasAll()/size()/[i],
+//   Bytes.size(), get()/exists()/getAfter()/existsAfter(), operador `is`.
+//
+//  Lecturas internas (get/exists/getAfter/existsAfter), peor caso sin caché:
+//   envío nuevo o corrección (lote de 3 escrituras): 4 + 3 + 3 = 10 de 20
+//   revisión del supervisor (lote de 2):             2 + 3     =  5 de 20
+//   limpieza de fotos (hasta 10 borrados + 1):       10 + 3    = 13 de 20
+//   ninguna operación individual pasa de 4 (límite: 10)
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------- Calendario (Guadalajara, UTC-6 fijo) ----------------
+    // Semana 0 = miércoles 1 ene 2025 00:00 Guadalajara = 2025-01-01T06:00:00Z.
+    // Semana n = [inicio(n), inicio(n+1)), de miércoles 00:00 a martes 23:59:59.
+    // Se valida con sumas y multiplicaciones de enteros (sin divisiones).
+    function inicioSemana(n) { return 1735711200000 + n * 604800000; }
+    function esSemanaActual(n) {
+      return n is int
+        && request.time.toMillis() >= inicioSemana(n)
+        && request.time.toMillis() < inicioSemana(n + 1);
+    }
+
+    // ---------------- Identidad ----------------
+    function autenticado() { return request.auth != null; }
+    function proveedor() { return request.auth.token.firebase.sign_in_provider; }
+    function correo() { return request.auth.token.email; }
+
+    // 1 lectura interna
+    function esSupervisor() {
+      return autenticado()
+        && proveedor() == 'google.com'
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/supervisores/$(request.auth.token.email));
+    }
+
+    // Administrador (dueño): solo lectura. 1 lectura interna.
+    function esAdmin() {
+      return autenticado()
+        && proveedor() == 'google.com'
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/administradores/$(request.auth.token.email));
+    }
+    // Supervisor o administrador: para LECTURAS únicamente.
+    function puedeVerTodo() { return esSupervisor() || esAdmin(); }
+
+    function esAnonimo() { return autenticado() && proveedor() == 'anonymous'; }
+    function rutaMiDispositivo() {
+      return /databases/$(database)/documents/dispositivos/$(request.auth.uid);
+    }
+    function rutaEmpleado(id) {
+      return /databases/$(database)/documents/empleados/$(id);
+    }
+
+    // Teléfono aprobado y ligado a ese empleado (1 lectura interna).
+    function esDuenoDe(id) {
+      let disp = get(rutaMiDispositivo()).data;
+      return disp.estado == 'aprobado' && disp.empleadoId == id;
+    }
+    // Además, empleado activo (2 lecturas internas).
+    function esEmpleado(id) {
+      return esAnonimo()
+        && id is string
+        && esDuenoDe(id)
+        && get(rutaEmpleado(id)).data.activo == true;
+    }
+
+    // ---------------- Rutas auxiliares ----------------
+    function rutaReporte(rid) {
+      return /databases/$(database)/documents/reportes/$(rid);
+    }
+    function rutaEvento(rid, eid) {
+      return /databases/$(database)/documents/reportes/$(rid)/eventos/$(eid);
+    }
+    function rutaFotos(rid, intento) {
+      return /databases/$(database)/documents/fotos/$(rid + '_' + string(intento));
+    }
+    // El ID del reporte tiene la forma  w<semana>_<empleadoId>  (ej. w100_marlen)
+    function empleadoDeRepId(rid) { return rid.split('_')[1]; }
+
+    // ---------------- Fotos: tamaño ----------------
+    // Cada foto: JPEG en binario (bytes), de 1 000 a 300 000 bytes.
+    // Peor caso por documento: 3 x 300 000 = 900 000 bytes + ~200 bytes de
+    // nombres y metadatos, por debajo del máximo de 1 048 576 bytes (1 MiB).
+    function fotoValida(x) { return x is bytes && x.size() >= 1000 && x.size() <= 300000; }
+    function fotosValidas(l) {
+      return l is list && l.size() >= 1 && l.size() <= 3
+        && fotoValida(l[0])
+        && (l.size() < 2 || fotoValida(l[1]))
+        && (l.size() < 3 || fotoValida(l[2]));
+    }
+
+    // =================================================================
+    //  supervisores/{correo}  — solo se administra desde la consola
+    // =================================================================
+    match /supervisores/{email} {
+      allow get: if autenticado() && proveedor() == 'google.com' && correo() == email;
+      allow list, create, update, delete: if false;
+    }
+
+    // =================================================================
+    //  administradores/{correo}  — solo se administra desde la consola
+    // =================================================================
+    match /administradores/{email} {
+      allow get: if autenticado() && proveedor() == 'google.com' && correo() == email;
+      allow list, create, update, delete: if false;
+    }
+
+    // =================================================================
+    //  empleados/{empleadoId}
+    // =================================================================
+    function empleadoValido(empId) {
+      let d = request.resource.data;
+      return empId.matches('^[a-z]{2,20}$')
+        && d.keys().hasOnly(['nombre', 'tarea', 'sucursal', 'activo', 'orden'])
+        && d.keys().hasAll(['nombre', 'tarea', 'sucursal', 'activo', 'orden'])
+        && d.nombre is string && d.nombre.size() > 0 && d.nombre.size() <= 40
+        && d.tarea is string && d.tarea.size() > 0 && d.tarea.size() <= 120
+        && d.sucursal == 'san-mateo'
+        && d.activo is bool
+        && d.orden is int;
+    }
+    match /empleados/{empId} {
+      allow get: if puedeVerTodo() || esEmpleado(empId);
+      allow list: if puedeVerTodo();
+      allow create, update: if esSupervisor() && empleadoValido(empId);
+      allow delete: if false;
+    }
+
+    // =================================================================
+    //  dispositivos/{uid}  — un documento por teléfono (sesión anónima)
+    // =================================================================
+    function solicitudValida() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['estado', 'codigo', 'nombreIndicado', 'agente', 'creadoEn'])
+        && d.keys().hasAll(['estado', 'codigo', 'nombreIndicado', 'agente', 'creadoEn'])
+        && d.estado == 'pendiente'
+        && d.codigo is string && d.codigo.matches('^[0-9]{6}$')
+        && d.nombreIndicado is string && d.nombreIndicado.size() >= 1 && d.nombreIndicado.size() <= 40
+        && d.agente is string && d.agente.size() <= 300
+        && d.creadoEn == request.time;
+    }
+    function aprobarDispositivo() {
+      let a = resource.data;
+      let d = request.resource.data;
+      return a.estado == 'pendiente'
+        && d.diff(a).affectedKeys().hasOnly(['estado', 'empleadoId', 'aprobadoPor', 'aprobadoEn'])
+        && d.estado == 'aprobado'
+        && d.empleadoId is string
+        && exists(rutaEmpleado(d.empleadoId))
+        && d.aprobadoPor == correo()
+        && d.aprobadoEn == request.time;
+    }
+    function revocarDispositivo() {
+      let a = resource.data;
+      let d = request.resource.data;
+      return a.estado == 'aprobado'
+        && d.diff(a).affectedKeys().hasOnly(['estado', 'revocadoPor', 'revocadoEn'])
+        && d.estado == 'revocado'
+        && d.revocadoPor == correo()
+        && d.revocadoEn == request.time;
+    }
+    match /dispositivos/{uid} {
+      allow get: if (esAnonimo() && request.auth.uid == uid) || puedeVerTodo();
+      allow list: if puedeVerTodo();
+      allow create: if esAnonimo() && request.auth.uid == uid && solicitudValida();
+      // El teléfono nunca puede modificar su propio estado.
+      allow update: if esSupervisor() && (aprobarDispositivo() || revocarDispositivo());
+      // Solo se borran solicitudes pendientes (cancelar / descartar solicitud).
+      allow delete: if resource.data.estado == 'pendiente'
+        && ((esAnonimo() && request.auth.uid == uid) || esSupervisor());
+    }
+
+    // =================================================================
+    //  reportes/{w<semana>_<empleadoId>}  — uno por empleado por semana
+    // =================================================================
+    // 4 lecturas internas: dispositivo, empleado, fotos (después), evento (después)
+    function crearReporte(rid) {
+      let d = request.resource.data;
+      let emp = get(rutaEmpleado(d.empleadoId)).data;
+      return esAnonimo()
+        && d.empleadoId is string
+        && esDuenoDe(d.empleadoId)
+        && emp.activo == true
+        && d.keys().hasOnly(['empleadoId', 'empleadoNombre', 'tarea', 'sucursal', 'semana',
+                             'creadoEn', 'ultimoEnvio', 'estado', 'intentos', 'numFotos',
+                             'dispositivo', 'revisadoPor', 'revisadoEn', 'motivo', 'fotosLimpias'])
+        && d.keys().hasAll(['empleadoId', 'empleadoNombre', 'tarea', 'sucursal', 'semana',
+                            'creadoEn', 'ultimoEnvio', 'estado', 'intentos', 'numFotos',
+                            'dispositivo', 'revisadoPor', 'revisadoEn', 'motivo', 'fotosLimpias'])
+        && esSemanaActual(d.semana)
+        && rid == 'w' + string(d.semana) + '_' + d.empleadoId
+        && d.empleadoNombre == emp.nombre
+        && d.tarea == emp.tarea
+        && d.sucursal == emp.sucursal
+        && d.creadoEn == request.time          // hora ORIGINAL: nunca cambia
+        && d.ultimoEnvio == request.time
+        && d.estado == 'pendiente'
+        && d.intentos is int && d.intentos == 1
+        && d.numFotos is int
+        && d.dispositivo == request.auth.uid
+        && d.revisadoPor == null && d.revisadoEn == null && d.motivo == null
+        && d.fotosLimpias == false
+        && d.numFotos == getAfter(rutaFotos(rid, 1)).data.imagenes.size()
+        && existsAfter(rutaEvento(rid, 'e1'));
+    }
+
+    // Corrección después de un rechazo (la hora original se conserva). 4 lecturas internas.
+    function reenviarReporte(rid) {
+      let a = resource.data;
+      let d = request.resource.data;
+      return esEmpleado(a.empleadoId)
+        && a.estado == 'rechazado'
+        && a.intentos < 10
+        && d.diff(a).affectedKeys().hasOnly(['estado', 'intentos', 'ultimoEnvio', 'numFotos',
+                                             'dispositivo', 'fotosLimpias'])
+        && d.estado == 'pendiente'
+        && d.intentos is int && d.intentos == a.intentos + 1
+        && d.numFotos is int
+        && d.ultimoEnvio == request.time
+        && d.dispositivo == request.auth.uid
+        && d.fotosLimpias == false
+        && d.numFotos == getAfter(rutaFotos(rid, a.intentos + 1)).data.imagenes.size()
+        && existsAfter(rutaEvento(rid, 'e' + string(a.intentos + 1)));
+    }
+
+    // Aprobación o rechazo por el supervisor. 2 lecturas internas.
+    function revisarReporte(rid) {
+      let a = resource.data;
+      let d = request.resource.data;
+      return esSupervisor()
+        && a.estado == 'pendiente'
+        && d.diff(a).affectedKeys().hasOnly(['estado', 'revisadoPor', 'revisadoEn', 'motivo'])
+        && d.revisadoPor == correo()
+        && d.revisadoEn == request.time
+        && ((d.estado == 'aprobado' && d.motivo == null)
+            || (d.estado == 'rechazado' && d.motivo is string
+                && d.motivo.size() >= 3 && d.motivo.size() <= 300))
+        && existsAfter(rutaEvento(rid, 'r' + string(a.intentos)));
+    }
+
+    // Marca que las fotos ya se borraron (limpieza al abrir el panel). 2 lecturas internas.
+    function marcarFotosLimpias(rid) {
+      let a = resource.data;
+      let d = request.resource.data;
+      return esSupervisor()
+        && a.fotosLimpias == false
+        && d.diff(a).affectedKeys().hasOnly(['fotosLimpias'])
+        && d.fotosLimpias == true
+        && request.time >= a.ultimoEnvio + duration.value(7, 'd')
+        && !existsAfter(rutaFotos(rid, a.intentos));
+    }
+
+    // ---------- Historial: e<n> = envío n;  r<n> = revisión del envío n ----------
+    // 3 lecturas internas: reporte (después), dispositivo, empleado
+    function crearEventoEnvio(rid, eid) {
+      let r = getAfter(rutaReporte(rid)).data;
+      let d = request.resource.data;
+      return esEmpleado(r.empleadoId)
+        && eid == 'e' + string(r.intentos)
+        && r.ultimoEnvio == request.time        // escrito en el mismo lote que el reporte
+        && d.keys().hasOnly(['tipo', 'intento', 'en', 'dispositivo', 'numFotos'])
+        && d.keys().hasAll(['tipo', 'intento', 'en', 'dispositivo', 'numFotos'])
+        && d.tipo == 'envio'
+        && d.intento is int && d.intento == r.intentos
+        && d.en == request.time
+        && d.dispositivo == request.auth.uid
+        && d.numFotos is int && d.numFotos == r.numFotos;
+    }
+    // 2 lecturas internas: supervisor, reporte (después)
+    function crearEventoRevision(rid, eid) {
+      let r = getAfter(rutaReporte(rid)).data;
+      let d = request.resource.data;
+      return esSupervisor()
+        && eid == 'r' + string(r.intentos)
+        && r.revisadoEn == request.time         // escrito en el mismo lote que la revisión
+        && d.keys().hasOnly(['tipo', 'intento', 'en', 'por', 'motivo'])
+        && d.keys().hasAll(['tipo', 'intento', 'en', 'por', 'motivo'])
+        && d.tipo == r.estado
+        && d.intento is int && d.intento == r.intentos
+        && d.en == request.time
+        && d.por == correo()
+        && d.motivo == r.motivo;
+    }
+
+    match /reportes/{repId} {
+      allow get: if puedeVerTodo() || esEmpleado(empleadoDeRepId(repId));
+      allow list: if puedeVerTodo()
+        || (esAnonimo() && esDuenoDe(resource.data.empleadoId));
+      allow create: if crearReporte(repId);
+      allow update: if reenviarReporte(repId) || revisarReporte(repId) || marcarFotosLimpias(repId);
+      allow delete: if false;
+
+      // Historial: append-only (nadie edita ni borra).
+      match /eventos/{evId} {
+        allow read: if puedeVerTodo() || esEmpleado(empleadoDeRepId(repId));
+        allow create: if crearEventoEnvio(repId, evId) || crearEventoRevision(repId, evId);
+        allow update, delete: if false;
+      }
+    }
+
+    // =================================================================
+    //  fotos/{w<semana>_<empleadoId>_<intento>}
+    // =================================================================
+    // 3 lecturas internas: reporte (después), dispositivo, empleado
+    function crearFotos(fid) {
+      let partes = fid.split('_');
+      let rid = partes[0] + '_' + partes[1];
+      let r = getAfter(rutaReporte(rid)).data;
+      let d = request.resource.data;
+      return partes.size() == 3
+        && esEmpleado(r.empleadoId)
+        && partes[2] == string(r.intentos)
+        && r.ultimoEnvio == request.time
+        && d.keys().hasOnly(['reporteId', 'intento', 'creadoEn', 'imagenes'])
+        && d.keys().hasAll(['reporteId', 'intento', 'creadoEn', 'imagenes'])
+        && d.reporteId == rid
+        && d.intento is int && d.intento == r.intentos
+        && d.creadoEn == request.time
+        && fotosValidas(d.imagenes);
+    }
+    match /fotos/{fotoId} {
+      // Lectura individual, solo supervisores y administradores, solo durante 7 días.
+      allow get: if puedeVerTodo()
+        && request.time < resource.data.creadoEn + duration.value(7, 'd');
+      allow list: if false;
+      allow create: if crearFotos(fotoId);
+      allow update: if false;
+      // Borrado físico: solo supervisores y solo cuando ya vencieron.
+      allow delete: if esSupervisor()
+        && (resource == null || request.time >= resource.data.creadoEn + duration.value(7, 'd'));
+    }
+
+    // Todo lo demás: cerrado.
+  }
+}

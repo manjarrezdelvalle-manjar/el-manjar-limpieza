@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>El Manjar · Limpieza</title>
+<meta name="theme-color" content="#2e7d32">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Limpieza">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icono-180.png">
+<link rel="icon" href="icono-192.png">
+<link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+<header class="barra">
+  <div><h1>El Manjar · Limpieza</h1><small>Sucursal San Mateo</small></div>
+</header>
+
+<main id="app">
+  <div class="cargando" id="cargando">Cargando…</div>
+
+  <!-- Pantalla inicial: elegir ruta -->
+  <section id="v-inicio" class="oculto">
+    <div class="tarjeta centro">
+      <h2>¿Cómo vas a entrar?</h2>
+      <p class="sutil">Elige una opción.</p>
+      <button class="primario boton-grande" id="b-soy-empleado">🧹 Soy empleado</button>
+      <p class="sutil" style="margin:6px 0 18px">Para reportar mi limpieza. La primera vez, Mario autoriza este teléfono.</p>
+      <button class="secundario boton-grande" id="b-soy-supervisor">🔒 Soy supervisor</button>
+      <p class="sutil" style="margin:6px 0 18px">Entrar con mi cuenta de Google para revisar limpiezas.</p>
+      <button class="neutro boton-grande" id="b-soy-admin">📊 Soy administrador</button>
+      <p class="sutil" style="margin:6px 0 0">Ver el resumen y el historial sin modificar nada.</p>
+    </div>
+  </section>
+
+  <!-- iPhone: primero agregar a pantalla de inicio -->
+  <section id="v-instalar" class="oculto">
+    <div class="tarjeta">
+      <h2>Antes de empezar</h2>
+      <p>En iPhone, esta app debe abrirse desde la <b>pantalla de inicio</b>. Si la usas desde Safari, el teléfono puede olvidar la autorización y tendrías que pedírsela otra vez a Mario.</p>
+      <ol>
+        <li>Toca el botón <b>Compartir</b> <span aria-hidden="true">⬆️</span> de Safari.</li>
+        <li>Elige <b>Agregar a pantalla de inicio</b>.</li>
+        <li>Abre la app <b>Limpieza</b> desde el ícono nuevo.</li>
+      </ol>
+      <button class="neutro boton-grande" id="b-omitir">Continuar aquí de todos modos</button>
+    </div>
+  </section>
+
+  <!-- Solicitar acceso -->
+  <section id="v-solicitar" class="oculto">
+    <div class="tarjeta">
+      <h2>Autorizar este teléfono</h2>
+      <p class="sutil">Solo se hace una vez. Escribe tu nombre y muéstrale a Mario el código que aparecerá.</p>
+      <input type="text" id="i-nombre" maxlength="40" placeholder="Tu nombre" autocomplete="given-name">
+      <button class="primario boton-grande" id="b-solicitar">Pedir autorización</button>
+      <div style="height:10px"></div>
+      <button class="neutro boton-grande" id="b-volver-inicio">‹ Volver</button>
+    </div>
+  </section>
+
+  <!-- Esperando aprobación -->
+  <section id="v-esperando" class="oculto">
+    <div class="tarjeta centro">
+      <h2>Muéstrale este código a Mario</h2>
+      <div class="codigo" id="t-codigo">——————</div>
+      <p class="sutil">Cuando Mario lo apruebe, esta pantalla cambiará sola.</p>
+      <button class="neutro" id="b-cancelar">Cancelar solicitud</button>
+    </div>
+  </section>
+
+  <!-- Teléfono revocado -->
+  <section id="v-revocado" class="oculto">
+    <div class="tarjeta centro">
+      <h2>Este teléfono ya no está autorizado</h2>
+      <p class="sutil">Si es un error, pide de nuevo la autorización a Mario.</p>
+      <button class="primario boton-grande" id="b-reiniciar">Pedir autorización otra vez</button>
+    </div>
+  </section>
+
+  <!-- Pantalla principal -->
+  <section id="v-principal" class="oculto">
+    <div id="tarjetas"></div>
+  </section>
+
+  <!-- Captura de fotos (se mueve dentro de la tarjeta activa) -->
+  <div id="captura" class="oculto">
+    <div class="miniaturas" id="miniaturas"></div>
+    <label class="boton secundario boton-grande" id="b-foto">
+      <input type="file" accept="image/*" capture="environment" id="i-foto" hidden>
+      <span id="t-foto">📷 Tomar foto</span>
+    </label>
+    <div style="height:10px"></div>
+    <button class="primario boton-grande" id="b-enviar" disabled>Enviar reporte</button>
+  </div>
+
+  <div class="pie" id="pie"></div>
+</main>
+
+<script type="module">
+import {
+  signInAnonymously, onAuthStateChanged, signOut, signInWithPopup, GoogleAuthProvider,
+  doc, getDoc, getDocs, collection, query, where, writeBatch,
+  serverTimestamp, onSnapshot, setDoc, deleteDoc, Bytes
+} from './firebase.js';
+import * as C from './comun.js';
+
+const vistas = ['cargando', 'v-inicio', 'v-instalar', 'v-solicitar', 'v-esperando', 'v-revocado', 'v-principal'];
+function mostrar(id) { vistas.forEach(v => C.$('#' + v).classList.toggle('oculto', v !== id)); }
+
+let fb;
+try { fb = C.iniciarFirebase(); }
+catch (e) { C.$('#cargando').textContent = e.message; throw e; }
+const { auth, db } = fb;
+
+// ---------- iPhone fuera de la pantalla de inicio ----------
+const esIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const instalada = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+let omitir = false;
+try { omitir = localStorage.getItem('omitirInstalar') === '1'; } catch (_) {}
+
+C.sincronizarHora();
+
+// ---------- Sesión + estado del teléfono ----------
+// Sin sesión: se muestra la pantalla inicial (empleado / supervisor).
+// Sesión anónima: es un teléfono de empleado y sigue su flujo.
+// Sesión de Google: es un supervisor y pasa a su panel.
+let dejarDeEscuchar = null;
+let empleado = null;   // { id, nombre, tarea, sucursal }
+let uid = null;
+let modoEmpleado = false;
+
+mostrar('cargando');
+onAuthStateChanged(auth, (user) => {
+  if (dejarDeEscuchar) { dejarDeEscuchar(); dejarDeEscuchar = null; }
+  if (!user) {
+    if (modoEmpleado) {
+      signInAnonymously(auth).catch(e => { C.$('#cargando').textContent = C.mensajeError(e); mostrar('cargando'); });
+    } else {
+      mostrar('v-inicio');
+    }
+    return;
+  }
+  if (!user.isAnonymous) { location.replace('supervisor.html'); return; }
+  modoEmpleado = true;
+  uid = user.uid;
+  dejarDeEscuchar = onSnapshot(doc(db, 'dispositivos', uid), (snap) => {
+    if (!snap.exists()) { mostrar('v-solicitar'); return; }
+    const d = snap.data();
+    if (d.estado === 'pendiente') { C.$('#t-codigo').textContent = d.codigo; mostrar('v-esperando'); }
+    else if (d.estado === 'revocado') { mostrar('v-revocado'); }
+    else if (d.estado === 'aprobado') { cargarEmpleado(d.empleadoId); }
+  }, (e) => { C.$('#cargando').textContent = C.mensajeError(e); mostrar('cargando'); });
+});
+
+// Ruta 1: empleado (sesión anónima solo después de elegir esta opción)
+function entrarComoEmpleado() {
+  modoEmpleado = true;
+  mostrar('cargando');
+  signInAnonymously(auth).catch(e => { C.$('#cargando').textContent = C.mensajeError(e); });
+}
+C.$('#b-soy-empleado').onclick = () => {
+  if (esIOS && !instalada && !omitir) { mostrar('v-instalar'); return; }
+  entrarComoEmpleado();
+};
+C.$('#b-omitir').onclick = () => {
+  try { localStorage.setItem('omitirInstalar', '1'); } catch (_) {}
+  omitir = true;
+  entrarComoEmpleado();
+};
+
+// Rutas 2 y 3: supervisor o administrador (Google). Al entrar, onAuthStateChanged
+// lleva al panel, y el panel decide el papel según las listas de Firebase.
+async function entrarConGoogle(b) {
+  b.disabled = true;
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (e) { C.aviso(C.mensajeError(e), 'error'); }
+  b.disabled = false;
+}
+C.$('#b-soy-supervisor').onclick = () => entrarConGoogle(C.$('#b-soy-supervisor'));
+C.$('#b-soy-admin').onclick = () => entrarConGoogle(C.$('#b-soy-admin'));
+
+// Regresar a la pantalla inicial antes de pedir autorización.
+C.$('#b-volver-inicio').onclick = async () => {
+  modoEmpleado = false;
+  await signOut(auth);
+};
+
+C.$('#b-solicitar').onclick = async () => {
+  const nombre = C.$('#i-nombre').value.trim();
+  if (!nombre) { C.aviso('Escribe tu nombre', 'error'); return; }
+  const n = new Uint32Array(1); crypto.getRandomValues(n);
+  const codigo = String(n[0] % 1000000).padStart(6, '0');
+  const b = C.$('#b-solicitar'); b.disabled = true;
+  try {
+    await setDoc(doc(db, 'dispositivos', uid), {
+      estado: 'pendiente', codigo, nombreIndicado: nombre.slice(0, 40),
+      agente: navigator.userAgent.slice(0, 300), creadoEn: serverTimestamp()
+    });
+  } catch (e) { C.aviso(C.mensajeError(e), 'error'); }
+  b.disabled = false;
+};
+C.$('#b-cancelar').onclick = async () => {
+  try { await deleteDoc(doc(db, 'dispositivos', uid)); } catch (e) { C.aviso(C.mensajeError(e), 'error'); }
+};
+// Teléfono revocado: se crea una sesión nueva (otra identidad) y se pide de nuevo.
+C.$('#b-reiniciar').onclick = async () => { await signOut(auth); };
+
+// ---------- Pantalla principal ----------
+async function cargarEmpleado(empId) {
+  try {
+    const s = await getDoc(doc(db, 'empleados', empId));
+    if (!s.exists()) throw new Error('Empleado no encontrado');
+    empleado = { id: empId, ...s.data() };
+    await pintar();
+    mostrar('v-principal');
+  } catch (e) {
+    console.error(e);
+    C.$('#cargando').textContent = String(e.code || '').includes('permission-denied') || e.message === 'Empleado no encontrado'
+      ? 'Tu usuario no está activo. Habla con Mario.'
+      : C.mensajeError(e);
+    mostrar('cargando');
+  }
+}
+
+const captura = C.$('#captura');
+const enCaptura = (sel) => captura.querySelector(sel);
+let objetivo = null;  // { modo: 'nuevo'|'reenvio', repId, rep }
+let fotos = [];       // [{ bytes, url }]
+
+async function pintar() {
+  const semana = C.semanaDe(C.ahora());
+  const repId = `w${semana}_${empleado.id}`;
+  const [actual, rechazados] = await Promise.all([
+    getDoc(doc(db, 'reportes', repId)),
+    getDocs(query(collection(db, 'reportes'), where('empleadoId', '==', empleado.id), where('estado', '==', 'rechazado')))
+  ]);
+
+  const cont = C.$('#tarjetas');
+  captura.classList.add('oculto');
+  document.body.appendChild(captura);   // sacarla antes de limpiar las tarjetas
+  cont.innerHTML = '';
+  cont.appendChild(tarjetaSemana(semana, repId, actual.exists() ? actual.data() : null));
+  rechazados.docs
+    .filter(d => d.id !== repId)
+    .sort((a, b) => b.data().semana - a.data().semana)
+    .forEach(d => cont.appendChild(tarjetaSemana(d.data().semana, d.id, d.data())));
+
+  C.$('#pie').textContent = `Teléfono autorizado para ${empleado.nombre}`;
+}
+
+function tarjetaSemana(semana, repId, rep) {
+  const el = document.createElement('div');
+  el.className = 'tarjeta';
+  const limite = C.limiteSemana(semana);
+  const esActual = semana === C.semanaDe(C.ahora());
+  let html = `<h2>${esActual ? `Hola, ${C.escapar(empleado.nombre)}` : 'Corrección pendiente'}</h2>
+    <h3>${C.escapar(rep ? rep.tarea : empleado.tarea)}</h3>
+    <p class="sutil">Semana ${C.rangoSemana(semana)} · Entrega antes del ${C.fechaHora(limite)}</p>`;
+
+  if (!rep) {
+    const tarde = C.ahora() > limite;
+    html += tarde
+      ? `<p><span class="estado tarde">Fuera de tiempo</span> Aún puedes enviarlo; quedará marcado como fuera de tiempo.</p>`
+      : `<p><span class="estado sin">Sin enviar</span></p>`;
+  } else {
+    const original = C.msDe(rep.creadoEn);
+    const ultimo = C.msDe(rep.ultimoEnvio);
+    const puntual = original != null && C.fueATiempo(original, rep.semana);
+    html += `<p><span class="estado ${rep.estado}">${{ pendiente: 'Enviado · en revisión', aprobado: 'Aprobado ✓', rechazado: 'Rechazado' }[rep.estado]}</span>
+      <span class="estado ${puntual ? 'atiempo' : 'tarde'}">${puntual ? 'A tiempo' : 'Fuera de tiempo'}</span></p>`;
+    if (original) html += `<p class="sutil">Enviado: ${C.fechaHora(original)}${rep.intentos > 1 && ultimo ? ` · Corrección: ${C.fechaHora(ultimo)}` : ''}</p>`;
+    if (rep.estado === 'rechazado' && rep.motivo) html += `<div class="motivo"><b>Motivo:</b> ${C.escapar(rep.motivo)}</div>`;
+  }
+  el.innerHTML = html;
+
+  if (!rep || rep.estado === 'rechazado') {
+    const modo = rep ? 'reenvio' : 'nuevo';
+    if (!objetivo || objetivo.repId === repId) {
+      activarCaptura(el, { modo, repId, rep, semana });
+    } else {
+      const b = document.createElement('button');
+      b.className = 'secundario boton-grande';
+      b.textContent = 'Corregir esta limpieza';
+      b.onclick = () => { limpiarFotos(); objetivo = { modo, repId, rep, semana }; pintar(); };
+      el.appendChild(b);
+    }
+  }
+  return el;
+}
+
+function activarCaptura(tarjeta, obj) {
+  objetivo = obj;
+  captura.classList.remove('oculto');
+  enCaptura('#b-enviar').textContent = obj.modo === 'reenvio' ? 'Reenviar corrección' : 'Enviar reporte';
+  tarjeta.appendChild(captura);
+  pintarFotos();
+}
+
+function limpiarFotos() { fotos.forEach(f => URL.revokeObjectURL(f.url)); fotos = []; }
+
+function pintarFotos() {
+  const m = enCaptura('#miniaturas');
+  m.innerHTML = '';
+  fotos.forEach((f, i) => {
+    const d = document.createElement('div');
+    d.className = 'miniatura';
+    d.innerHTML = `<img src="${f.url}" alt="Foto ${i + 1}"><button aria-label="Quitar foto">✕</button>`;
+    d.querySelector('button').onclick = () => { URL.revokeObjectURL(f.url); fotos.splice(i, 1); pintarFotos(); };
+    m.appendChild(d);
+  });
+  m.classList.toggle('oculto', fotos.length === 0);
+  const lleno = fotos.length >= C.MAX_FOTOS;
+  enCaptura('#b-foto').classList.toggle('oculto', lleno);
+  enCaptura('#t-foto').textContent = fotos.length === 0 ? '📷 Tomar foto' : `📷 Otra foto (${fotos.length} de ${C.MAX_FOTOS})`;
+  enCaptura('#b-enviar').disabled = fotos.length === 0;
+}
+
+enCaptura('#i-foto').onchange = async (ev) => {
+  const archivo = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!archivo || fotos.length >= C.MAX_FOTOS) return;
+  enCaptura('#t-foto').textContent = 'Procesando…';
+  try {
+    const { bytes, blob } = await C.reducirFoto(archivo);
+    fotos.push({ bytes, url: URL.createObjectURL(blob) });
+  } catch (e) { C.aviso(e.message, 'error'); }
+  pintarFotos();
+};
+
+enCaptura('#b-enviar').onclick = async () => {
+  if (!objetivo || fotos.length === 0) return;
+  const b = enCaptura('#b-enviar');
+  b.disabled = true; b.textContent = 'Enviando…';
+  const lento = setTimeout(() => { b.textContent = 'Enviando… (conexión lenta, no cierres la app)'; }, 15000);
+  try {
+    if (objetivo.modo === 'nuevo') await enviarNuevo();
+    else await reenviar();
+    limpiarFotos();
+    objetivo = null;
+    C.aviso('¡Reporte enviado!');
+    await pintar();
+  } catch (e) {
+    C.aviso(C.mensajeError(e), 'error');
+    b.disabled = false;
+    b.textContent = objetivo && objetivo.modo === 'reenvio' ? 'Reenviar corrección' : 'Enviar reporte';
+  } finally { clearTimeout(lento); }
+};
+
+function imagenes() { return fotos.map(f => Bytes.fromUint8Array(f.bytes)); }
+
+async function enviarNuevo() {
+  // La semana la verifica el servidor; si el teléfono está justo en el cambio
+  // de semana (miércoles 00:00) se intenta con la semana vecina.
+  const t = C.ahora();
+  const n = C.semanaDe(t);
+  const candidatas = [n];
+  if (t - C.inicioSemana(n) < 10 * 60000) candidatas.push(n - 1);
+  if (C.inicioSemana(n + 1) - t < 10 * 60000) candidatas.push(n + 1);
+
+  let ultimoError;
+  for (const semana of candidatas) {
+    const repId = `w${semana}_${empleado.id}`;
+    const lote = writeBatch(db);
+    lote.set(doc(db, 'fotos', `${repId}_1`), {
+      reporteId: repId, intento: 1, creadoEn: serverTimestamp(), imagenes: imagenes()
+    });
+    lote.set(doc(db, 'reportes', repId), {
+      empleadoId: empleado.id, empleadoNombre: empleado.nombre, tarea: empleado.tarea,
+      sucursal: empleado.sucursal, semana,
+      creadoEn: serverTimestamp(), ultimoEnvio: serverTimestamp(),
+      estado: 'pendiente', intentos: 1, numFotos: fotos.length, dispositivo: uid,
+      revisadoPor: null, revisadoEn: null, motivo: null, fotosLimpias: false
+    });
+    lote.set(doc(db, 'reportes', repId, 'eventos', 'e1'), {
+      tipo: 'envio', intento: 1, en: serverTimestamp(), dispositivo: uid, numFotos: fotos.length
+    });
+    try { await lote.commit(); return; } catch (e) { ultimoError = e; if (!String(e.code).includes('permission-denied')) break; }
+  }
+  throw ultimoError;
+}
+
+async function reenviar() {
+  const repId = objetivo.repId;
+  const actual = await getDoc(doc(db, 'reportes', repId));
+  const rep = actual.data();
+  if (!rep || rep.estado !== 'rechazado') throw new Error('Este reporte ya no está rechazado.');
+  const k = rep.intentos + 1;
+  const lote = writeBatch(db);
+  lote.set(doc(db, 'fotos', `${repId}_${k}`), {
+    reporteId: repId, intento: k, creadoEn: serverTimestamp(), imagenes: imagenes()
+  });
+  lote.update(doc(db, 'reportes', repId), {
+    estado: 'pendiente', intentos: k, ultimoEnvio: serverTimestamp(),
+    numFotos: fotos.length, dispositivo: uid, fotosLimpias: false
+  });
+  lote.set(doc(db, 'reportes', repId, 'eventos', `e${k}`), {
+    tipo: 'envio', intento: k, en: serverTimestamp(), dispositivo: uid, numFotos: fotos.length
+  });
+  await lote.commit();
+}
+</script>
+</body>
+</html>
