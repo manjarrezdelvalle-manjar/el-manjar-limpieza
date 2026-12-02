@@ -5,14 +5,16 @@
 //  (Estos valores no son secretos: la seguridad está en las reglas.)
 // =====================================================================
 
+
 export const firebaseConfig = {
-  apiKey: "PENDIENTE",
-  authDomain: "PENDIENTE",
-  projectId: "PENDIENTE",
-  storageBucket: "",
-  messagingSenderId: "PENDIENTE",
-  appId: "PENDIENTE"
+  apiKey: "AIzaSyBCCYzUqHjvMm3qxnxcAtgglX5-hkBRbk4",
+  authDomain: "el-manjar-limpieza.firebaseapp.com",
+  projectId: "el-manjar-limpieza",
+  storageBucket: "el-manjar-limpieza.firebasestorage.app",
+  messagingSenderId: "747362853527",
+  appId: "1:747362853527:web:47ee08013d17f1bf7f7fd2"
 };
+
 
 // App Check (se configura en una etapa posterior; vacío = desactivado).
 // proveedor: "enterprise" o "v3"
