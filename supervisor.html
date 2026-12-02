@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>El Manjar · Limpieza · Supervisión</title>
+<meta name="theme-color" content="#2e7d32">
+<meta name="robots" content="noindex">
+<link rel="icon" href="icono-192.png">
+<link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+<header class="barra">
+  <div><h1>Supervisión de limpieza</h1><small id="t-usuario">San Mateo</small></div>
+  <button id="b-salir" class="oculto">Salir</button>
+</header>
+
+<nav class="pestanas oculto" id="pestanas">
+  <button data-p="revisar" class="activa">Revisar <span class="contador oculto" id="n-revisar"></span></button>
+  <button data-p="semana">Semana</button>
+  <button data-p="telefonos">Teléfonos <span class="contador oculto" id="n-telefonos"></span></button>
+</nav>
+
+<main>
+  <div class="cargando" id="cargando">Cargando…</div>
+
+  <section id="v-entrar" class="oculto">
+    <div class="tarjeta centro">
+      <h2>Acceso de supervisores</h2>
+      <p class="sutil">Entra con tu cuenta de Google autorizada.</p>
+      <button class="primario boton-grande" id="b-entrar">Entrar con Google</button>
+    </div>
+  </section>
+
+  <section id="v-noautorizado" class="oculto">
+    <div class="tarjeta centro">
+      <h2>Cuenta no autorizada</h2>
+      <p>La cuenta <b id="t-correo"></b> no está registrada como supervisor.</p>
+      <button class="neutro" id="b-salir2">Usar otra cuenta</button>
+    </div>
+  </section>
+
+  <section id="v-revisar" class="oculto"><div id="lista-revisar"></div></section>
+
+  <section id="v-semana" class="oculto">
+    <div class="tarjeta">
+      <div class="navsemana">
+        <button class="neutro" id="b-ant">‹</button>
+        <div class="centro"><b id="t-semana"></b><div class="sutil" id="t-limite"></div></div>
+        <button class="neutro" id="b-sig">›</button>
+      </div>
+      <div id="lista-semana"></div>
+    </div>
+  </section>
+
+  <section id="v-telefonos" class="oculto"><div id="lista-telefonos"></div></section>
+
+  <section id="v-detalle" class="oculto"><div id="detalle"></div></section>
+
+  <div class="pie" id="pie"></div>
+</main>
+
+<script type="module">
+import {
+  signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut,
+  doc, getDoc, getDocs, collection, query, where, writeBatch,
+  serverTimestamp, onSnapshot, deleteDoc
+} from './firebase.js';
+import { EMPLEADOS_INICIALES } from './config.js';
+import * as C from './comun.js';
+
+const vistas = ['cargando', 'v-entrar', 'v-noautorizado', 'v-revisar', 'v-semana', 'v-telefonos', 'v-detalle'];
+function mostrar(id) { vistas.forEach(v => C.$('#' + v).classList.toggle('oculto', v !== id)); window.scrollTo(0, 0); }
+
+let fb;
+try { fb = C.iniciarFirebase(); }
+catch (e) { C.$('#cargando').textContent = e.message; throw e; }
+const { auth, db, projectId } = fb;
+C.$('#pie').textContent = `Proyecto Firebase: ${projectId}`;
+C.sincronizarHora();
+
+let correo = null;
+let empleados = [];          // [{id, nombre, tarea, activo, orden}]
+let pestana = 'revisar';
+let semanaVista = C.semanaDe(C.ahora());
+const escuchas = [];
+
+// ---------------- Sesión ----------------
+C.$('#b-entrar').onclick = async () => {
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (e) { C.aviso(C.mensajeError(e), 'error'); }
+};
+const salir = async () => { escuchas.splice(0).forEach(f => f()); await signOut(auth); };
+C.$('#b-salir').onclick = salir;
+C.$('#b-salir2').onclick = salir;
+
+onAuthStateChanged(auth, async (user) => {
+  C.$('#pestanas').classList.add('oculto');
+  C.$('#b-salir').classList.add('oculto');
+  if (!user || user.isAnonymous) { mostrar('v-entrar'); return; }
+  correo = user.email;
+  mostrar('cargando');
+  let autorizado = false;
+  try { autorizado = (await getDoc(doc(db, 'supervisores', correo))).exists(); } catch (_) {}
+  if (!autorizado) { C.$('#t-correo').textContent = correo; mostrar('v-noautorizado'); return; }
+
+  C.$('#t-usuario').textContent = correo;
+  C.$('#b-salir').classList.remove('oculto');
+  C.$('#pestanas').classList.remove('oculto');
+  await cargarEmpleados();
+  escucharPendientes();
+  escucharTelefonos();
+  irA('revisar');
+  limpiarFotosVencidas();  // en segundo plano
+});
+
+// ---------------- Pestañas ----------------
+document.querySelectorAll('#pestanas button').forEach(b => b.onclick = () => irA(b.dataset.p));
+function irA(p) {
+  pestana = p;
+  document.querySelectorAll('#pestanas button').forEach(b => b.classList.toggle('activa', b.dataset.p === p));
+  if (p === 'semana') pintarSemana();
+  if (p === 'telefonos') pintarTelefonos();
+  mostrar('v-' + p);
+}
+
+// ---------------- Empleados ----------------
+async function cargarEmpleados() {
+  const s = await getDocs(collection(db, 'empleados'));
+  empleados = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.orden - b.orden);
+}
+const nombreDe = (id) => (empleados.find(e => e.id === id) || {}).nombre || id;
+
+async function crearEmpleadosIniciales() {
+  const lote = writeBatch(db);
+  EMPLEADOS_INICIALES.forEach(e => lote.set(doc(db, 'empleados', e.id), {
+    nombre: e.nombre, tarea: e.tarea, sucursal: 'san-mateo', activo: true, orden: e.orden
+  }));
+  await lote.commit();
+  await cargarEmpleados();
+}
+
+// ---------------- Revisar (pendientes) ----------------
+let pendientes = [];
+function escucharPendientes() {
+  escuchas.push(onSnapshot(query(collection(db, 'reportes'), where('estado', '==', 'pendiente')), (s) => {
+    pendientes = s.docs.map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (C.msDe(a.ultimoEnvio) || 0) - (C.msDe(b.ultimoEnvio) || 0));
+    const n = C.$('#n-revisar');
+    n.textContent = pendientes.length; n.classList.toggle('oculto', pendientes.length === 0);
+    pintarPendientes();
+  }, (e) => C.aviso(C.mensajeError(e), 'error')));
+}
+function etiquetasReporte(r) {
+  const original = C.msDe(r.creadoEn);
+  const ultimo = C.msDe(r.ultimoEnvio);
+  const puntual = original != null && C.fueATiempo(original, r.semana);
+  let h = `<span class="estado ${r.estado}">${{ pendiente: 'Por revisar', aprobado: 'Aprobado', rechazado: 'Rechazado' }[r.estado]}</span>`;
+  h += `<span class="estado ${puntual ? 'atiempo' : 'tarde'}">${puntual ? 'A tiempo' : 'Fuera de tiempo'}</span>`;
+  if (r.intentos > 1) {
+    const corr = ultimo != null && C.fueATiempo(ultimo, r.semana);
+    h += `<span class="estado sin">Corrección ${r.intentos - 1}${corr ? '' : ' · fuera de tiempo'}</span>`;
+  }
+  return h;
+}
+function pintarPendientes() {
+  const cont = C.$('#lista-revisar');
+  let h = '';
+  if (empleados.length === 0) {
+    h += `<div class="tarjeta"><h3>No hay empleados registrados</h3>
+      <p class="sutil">Carga la lista inicial de San Mateo (Marlen, Fanny, Pedro, Said, Alexia y Ana).</p>
+      <button class="primario boton-grande" id="b-iniciales">Cargar empleados</button></div>`;
+  }
+  h += `<div class="tarjeta"><h2>Por revisar</h2>`;
+  if (pendientes.length === 0) h += `<p class="sutil">No hay limpiezas pendientes de revisión.</p>`;
+  pendientes.forEach(r => {
+    h += `<div class="item tocable" data-id="${C.escapar(r.id)}">
+      <div class="datos"><b>${C.escapar(r.empleadoNombre)}</b> · ${C.escapar(r.tarea)}
+        <div class="sutil">Semana ${C.rangoSemana(r.semana)} · enviado ${C.fechaHora(C.msDe(r.ultimoEnvio) || 0)}</div>
+        <div class="etiquetas">${etiquetasReporte(r)}</div></div><span>›</span></div>`;
+  });
+  h += `</div>`;
+  cont.innerHTML = h;
+  cont.querySelectorAll('.item').forEach(el => el.onclick = () => abrirDetalle(el.dataset.id));
+  const bi = C.$('#b-iniciales');
+  if (bi) bi.onclick = async () => {
+    bi.disabled = true;
+    try { await crearEmpleadosIniciales(); C.aviso('Empleados cargados'); pintarPendientes(); pintarTelefonos(); }
+    catch (e) { C.aviso(C.mensajeError(e), 'error'); bi.disabled = false; }
+  };
+}
+
+// ---------------- Detalle y revisión ----------------
+const urlsDetalle = [];
+async function abrirDetalle(repId) {
+  urlsDetalle.splice(0).forEach(u => URL.revokeObjectURL(u));
+  const cont = C.$('#detalle');
+  cont.innerHTML = `<div class="cargando">Cargando…</div>`;
+  mostrar('v-detalle');
+  try {
+    const s = await getDoc(doc(db, 'reportes', repId));
+    if (!s.exists()) throw new Error('Reporte no encontrado');
+    const r = s.data();
+    const eventos = (await getDocs(collection(db, 'reportes', repId, 'eventos'))).docs.map(d => d.data())
+      .sort((a, b) => (C.msDe(a.en) || 0) - (C.msDe(b.en) || 0));
+
+    // Fotos del último envío (solo visibles 7 días)
+    let fotosHtml = '';
+    const ultimo = C.msDe(r.ultimoEnvio) || 0;
+    if (C.ahora() < ultimo + C.VIDA_FOTOS_MS - 60000) {
+      try {
+        const f = await getDoc(doc(db, 'fotos', `${repId}_${r.intentos}`));
+        if (f.exists()) {
+          f.data().imagenes.forEach(b => {
+            const url = URL.createObjectURL(new Blob([b.toUint8Array()], { type: 'image/jpeg' }));
+            urlsDetalle.push(url);
+            fotosHtml += `<img src="${url}" alt="Foto de la limpieza">`;
+          });
+        }
+      } catch (_) { /* vencida o sin permiso */ }
+    }
+    if (!fotosHtml) fotosHtml = `<p class="sutil">Las fotos ya no están disponibles (se ocultan 7 días después del envío).</p>`;
+
+    let h = `<div class="tarjeta">
+      <button class="neutro" id="b-volver">‹ Volver</button>
+      <h2 style="margin-top:12px">${C.escapar(r.empleadoNombre)}</h2>
+      <h3>${C.escapar(r.tarea)}</h3>
+      <p class="sutil">Semana ${C.rangoSemana(r.semana)} · límite ${C.fechaHora(C.limiteSemana(r.semana))}</p>
+      <div class="etiquetas">${etiquetasReporte(r)}</div>
+      <p class="sutil">Primer envío: ${C.fechaHora(C.msDe(r.creadoEn) || 0)}${r.intentos > 1 ? `<br>Último envío: ${C.fechaHora(ultimo)}` : ''}</p>
+      <div class="fotos-grandes">${fotosHtml}</div>`;
+
+    if (r.estado === 'pendiente') {
+      h += `<p><b>Revisa físicamente la limpieza antes de decidir.</b></p>
+        <button class="primario boton-grande" id="b-aprobar">Aprobar</button>
+        <div style="height:10px"></div>
+        <textarea id="i-motivo" maxlength="300" placeholder="Motivo del rechazo (obligatorio para rechazar)"></textarea>
+        <button class="peligro boton-grande" id="b-rechazar">Rechazar</button>`;
+    } else if (r.motivo) {
+      h += `<div class="motivo"><b>Motivo:</b> ${C.escapar(r.motivo)}</div>`;
+    }
+
+    h += `<h3 style="margin-top:16px">Historial</h3><ul class="historial">`;
+    eventos.forEach(e => {
+      const cuando = C.fechaHora(C.msDe(e.en) || 0);
+      if (e.tipo === 'envio') {
+        const puntual = C.fueATiempo(C.msDe(e.en) || 0, r.semana);
+        h += `<li>📷 ${e.intento === 1 ? 'Envío' : `Corrección ${e.intento - 1}`} · ${cuando} · ${e.numFotos} foto(s) · ${puntual ? 'a tiempo' : 'fuera de tiempo'}</li>`;
+      } else {
+        h += `<li>${e.tipo === 'aprobado' ? '✅ Aprobado' : '❌ Rechazado'} · ${cuando} · ${C.escapar(e.por)}${e.motivo ? `<br><i>${C.escapar(e.motivo)}</i>` : ''}</li>`;
+      }
+    });
+    h += `</ul></div>`;
+    cont.innerHTML = h;
+
+    C.$('#b-volver').onclick = () => irA(pestana);
+    cont.querySelectorAll('.fotos-grandes img').forEach(img => img.onclick = () => verFoto(img.src));
+    if (r.estado === 'pendiente') {
+      C.$('#b-aprobar').onclick = () => revisar(repId, r, 'aprobado', null);
+      C.$('#b-rechazar').onclick = () => {
+        const m = C.$('#i-motivo').value.trim();
+        if (m.length < 3) { C.aviso('Escribe el motivo del rechazo', 'error'); return; }
+        revisar(repId, r, 'rechazado', m);
+      };
+    }
+  } catch (e) {
+    cont.innerHTML = `<div class="tarjeta"><p>${C.escapar(C.mensajeError(e))}</p><button class="neutro" id="b-volver">‹ Volver</button></div>`;
+    C.$('#b-volver').onclick = () => irA(pestana);
+  }
+}
+
+async function revisar(repId, r, estado, motivo) {
+  document.querySelectorAll('#b-aprobar, #b-rechazar').forEach(b => b.disabled = true);
+  try {
+    const lote = writeBatch(db);
+    lote.update(doc(db, 'reportes', repId), {
+      estado, motivo, revisadoPor: correo, revisadoEn: serverTimestamp()
+    });
+    lote.set(doc(db, 'reportes', repId, 'eventos', `r${r.intentos}`), {
+      tipo: estado, intento: r.intentos, en: serverTimestamp(), por: correo, motivo
+    });
+    await lote.commit();
+    C.aviso(estado === 'aprobado' ? 'Limpieza aprobada' : 'Limpieza rechazada');
+    irA(pestana);
+  } catch (e) {
+    C.aviso(C.mensajeError(e), 'error');
+    document.querySelectorAll('#b-aprobar, #b-rechazar').forEach(b => b.disabled = false);
+  }
+}
+
+function verFoto(src) {
+  const v = document.createElement('div');
+  v.className = 'visor';
+  v.innerHTML = `<img src="${src}" alt="">`;
+  v.onclick = () => v.remove();
+  document.body.appendChild(v);
+}
+
+// ---------------- Semana (cumplimiento e historial) ----------------
+C.$('#b-ant').onclick = () => { semanaVista--; pintarSemana(); };
+C.$('#b-sig').onclick = () => { if (semanaVista < C.semanaDe(C.ahora())) { semanaVista++; pintarSemana(); } };
+
+async function pintarSemana() {
+  const n = semanaVista;
+  C.$('#t-semana').textContent = `Semana ${C.rangoSemana(n)}`;
+  C.$('#t-limite').textContent = `Límite: ${C.fechaHora(C.limiteSemana(n))}`;
+  const cont = C.$('#lista-semana');
+  cont.innerHTML = `<div class="cargando">Cargando…</div>`;
+  try {
+    const s = await getDocs(query(collection(db, 'reportes'), where('semana', '==', n)));
+    if (n !== semanaVista) return;
+    const porEmp = {};
+    s.docs.forEach(d => { porEmp[d.data().empleadoId] = { id: d.id, ...d.data() }; });
+    const vencida = C.ahora() > C.limiteSemana(n);
+    let h = '';
+    const ids = new Set([...empleados.filter(e => e.activo).map(e => e.id), ...Object.keys(porEmp)]);
+    [...ids].forEach(id => {
+      const r = porEmp[id];
+      const e = empleados.find(x => x.id === id) || { nombre: r ? r.empleadoNombre : id, tarea: r ? r.tarea : '' };
+      h += `<div class="item ${r ? 'tocable' : ''}" ${r ? `data-id="${C.escapar(r.id)}"` : ''}>
+        <div class="datos"><b>${C.escapar(e.nombre)}</b> · ${C.escapar(r ? r.tarea : e.tarea)}
+        <div class="etiquetas">${r ? etiquetasReporte(r) : (vencida ? '<span class="estado falta">No entregado</span>' : '<span class="estado sin">Sin enviar</span>')}</div></div>
+        ${r ? '<span>›</span>' : ''}</div>`;
+    });
+    cont.innerHTML = h || `<p class="sutil">Sin registros.</p>`;
+    cont.querySelectorAll('.item.tocable').forEach(el => el.onclick = () => abrirDetalle(el.dataset.id));
+  } catch (e) { cont.innerHTML = `<p>${C.escapar(C.mensajeError(e))}</p>`; }
+}
+
+// ---------------- Teléfonos ----------------
+let telefonos = [];
+function escucharTelefonos() {
+  escuchas.push(onSnapshot(collection(db, 'dispositivos'), (s) => {
+    telefonos = s.docs.map(d => ({ id: d.id, ...d.data() }));
+    const n = telefonos.filter(t => t.estado === 'pendiente').length;
+    const el = C.$('#n-telefonos'); el.textContent = n; el.classList.toggle('oculto', n === 0);
+    pintarTelefonos();
+  }, (e) => C.aviso(C.mensajeError(e), 'error')));
+}
+function pintarTelefonos() {
+  const cont = C.$('#lista-telefonos');
+  const pend = telefonos.filter(t => t.estado === 'pendiente')
+    .sort((a, b) => (C.msDe(b.creadoEn) || 0) - (C.msDe(a.creadoEn) || 0));
+  const aprob = telefonos.filter(t => t.estado === 'aprobado');
+  const opciones = empleados.filter(e => e.activo)
+    .map(e => `<option value="${C.escapar(e.id)}">${C.escapar(e.nombre)}</option>`).join('');
+
+  let h = `<div class="tarjeta"><h2>Solicitudes</h2>
+    <p class="sutil">Aprueba solo si tienes el teléfono enfrente y el código coincide.</p>`;
+  if (pend.length === 0) h += `<p class="sutil">No hay solicitudes.</p>`;
+  pend.forEach(t => {
+    h += `<div class="item" style="display:block">
+      <div class="codigo" style="font-size:30px;margin:0">${C.escapar(t.codigo)}</div>
+      <div>Dice llamarse: <b>${C.escapar(t.nombreIndicado)}</b></div>
+      <div class="sutil">${C.escapar(C.tipoTelefono(t.agente))} · ${C.fechaHora(C.msDe(t.creadoEn) || 0)}</div>
+      <select data-sel="${C.escapar(t.id)}"><option value="">¿De quién es este teléfono?</option>${opciones}</select>
+      <div class="fila"><button class="primario" data-aprobar="${C.escapar(t.id)}">Aprobar</button>
+      <button class="neutro" data-borrar="${C.escapar(t.id)}">Descartar</button></div></div>`;
+  });
+  h += `</div><div class="tarjeta"><h2>Teléfonos autorizados</h2>`;
+  if (aprob.length === 0) h += `<p class="sutil">Ninguno todavía.</p>`;
+  empleados.forEach(e => {
+    aprob.filter(t => t.empleadoId === e.id).forEach(t => {
+      h += `<div class="item"><div class="datos"><b>${C.escapar(e.nombre)}</b>
+        <div class="sutil">${C.escapar(C.tipoTelefono(t.agente))} · desde ${C.fechaHora(C.msDe(t.aprobadoEn) || 0)}</div></div>
+        <button class="neutro" data-revocar="${C.escapar(t.id)}">Quitar</button></div>`;
+    });
+  });
+  h += `<p class="sutil">Si un empleado cambia de teléfono o de navegador: que abra la app en el nuevo, apruébalo aquí y quita el anterior.</p></div>`;
+  cont.innerHTML = h;
+
+  cont.querySelectorAll('[data-aprobar]').forEach(b => b.onclick = async () => {
+    const id = b.dataset.aprobar;
+    const emp = cont.querySelector(`[data-sel="${CSS.escape(id)}"]`).value;
+    if (!emp) { C.aviso('Elige de quién es el teléfono', 'error'); return; }
+    b.disabled = true;
+    try {
+      const lote = writeBatch(db);
+      lote.update(doc(db, 'dispositivos', id), {
+        estado: 'aprobado', empleadoId: emp, aprobadoPor: correo, aprobadoEn: serverTimestamp()
+      });
+      await lote.commit();
+      C.aviso(`Teléfono de ${nombreDe(emp)} aprobado`);
+    } catch (e) { C.aviso(C.mensajeError(e), 'error'); b.disabled = false; }
+  });
+  cont.querySelectorAll('[data-borrar]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await deleteDoc(doc(db, 'dispositivos', b.dataset.borrar)); }
+    catch (e) { C.aviso(C.mensajeError(e), 'error'); b.disabled = false; }
+  });
+  cont.querySelectorAll('[data-revocar]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const lote = writeBatch(db);
+      lote.update(doc(db, 'dispositivos', b.dataset.revocar), {
+        estado: 'revocado', revocadoPor: correo, revocadoEn: serverTimestamp()
+      });
+      await lote.commit();
+      C.aviso('Acceso retirado');
+    } catch (e) { C.aviso(C.mensajeError(e), 'error'); b.disabled = false; }
+  });
+}
+
+// ---------------- Borrado físico de fotos vencidas ----------------
+// Las reglas ya impiden VER fotos con más de 7 días. Aquí se borran
+// físicamente cuando un supervisor abre el panel (no a la hora exacta).
+async function limpiarFotosVencidas() {
+  try {
+    const s = await getDocs(query(collection(db, 'reportes'), where('fotosLimpias', '==', false)));
+    const margen = 60 * 60 * 1000; // 1 h de margen por diferencias de reloj
+    for (const d of s.docs) {
+      const r = d.data();
+      const ultimo = C.msDe(r.ultimoEnvio);
+      if (ultimo == null || C.ahora() < ultimo + C.VIDA_FOTOS_MS + margen) continue;
+      const lote = writeBatch(db);
+      for (let i = 1; i <= r.intentos; i++) lote.delete(doc(db, 'fotos', `${d.id}_${i}`));
+      lote.update(doc(db, 'reportes', d.id), { fotosLimpias: true });
+      try { await lote.commit(); } catch (e) { console.warn('No se pudo limpiar', d.id, e); }
+    }
+  } catch (e) { console.warn('Limpieza de fotos', e); }
+}
+</script>
+</body>
+</html>
