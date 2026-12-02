@@ -28,7 +28,10 @@
     <div class="tarjeta centro">
       <h2>Acceso de supervisores</h2>
       <p class="sutil">Entra con tu cuenta de Google autorizada.</p>
+      <div class="motivo oculto" id="t-aviso-empleado">Este teléfono está autorizado como teléfono de empleado. Si entras aquí como supervisor, perderá esa autorización y Mario tendría que aprobarlo de nuevo.</div>
       <button class="primario boton-grande" id="b-entrar">Entrar con Google</button>
+      <div style="height:10px"></div>
+      <a class="boton neutro boton-grande" href="index.html">‹ Volver al inicio</a>
     </div>
   </section>
 
@@ -37,6 +40,8 @@
       <h2>Cuenta no autorizada</h2>
       <p>La cuenta <b id="t-correo"></b> no está registrada como supervisor.</p>
       <button class="neutro" id="b-salir2">Usar otra cuenta</button>
+      <div style="height:10px"></div>
+      <a class="boton neutro" href="index.html">‹ Volver al inicio</a>
     </div>
   </section>
 
@@ -97,7 +102,11 @@ C.$('#b-salir2').onclick = salir;
 onAuthStateChanged(auth, async (user) => {
   C.$('#pestanas').classList.add('oculto');
   C.$('#b-salir').classList.add('oculto');
-  if (!user || user.isAnonymous) { mostrar('v-entrar'); return; }
+  if (!user || user.isAnonymous) {
+    C.$('#t-aviso-empleado').classList.toggle('oculto', !(user && user.isAnonymous));
+    mostrar('v-entrar');
+    return;
+  }
   correo = user.email;
   mostrar('cargando');
   let autorizado = false;

@@ -22,6 +22,18 @@
 <main id="app">
   <div class="cargando" id="cargando">Cargando…</div>
 
+  <!-- Pantalla inicial: elegir ruta -->
+  <section id="v-inicio" class="oculto">
+    <div class="tarjeta centro">
+      <h2>¿Cómo vas a entrar?</h2>
+      <p class="sutil">Elige una opción.</p>
+      <button class="primario boton-grande" id="b-soy-empleado">🧹 Soy empleado</button>
+      <p class="sutil" style="margin:6px 0 18px">Para reportar mi limpieza. La primera vez, Mario autoriza este teléfono.</p>
+      <button class="secundario boton-grande" id="b-soy-supervisor">🔒 Soy supervisor</button>
+      <p class="sutil" style="margin:6px 0 0">Entrar con mi cuenta de Google para revisar limpiezas.</p>
+    </div>
+  </section>
+
   <!-- iPhone: primero agregar a pantalla de inicio -->
   <section id="v-instalar" class="oculto">
     <div class="tarjeta">
@@ -43,6 +55,8 @@
       <p class="sutil">Solo se hace una vez. Escribe tu nombre y muéstrale a Mario el código que aparecerá.</p>
       <input type="text" id="i-nombre" maxlength="40" placeholder="Tu nombre" autocomplete="given-name">
       <button class="primario boton-grande" id="b-solicitar">Pedir autorización</button>
+      <div style="height:10px"></div>
+      <button class="neutro boton-grande" id="b-volver-inicio">‹ Volver</button>
     </div>
   </section>
 
@@ -86,13 +100,13 @@
 
 <script type="module">
 import {
-  signInAnonymously, onAuthStateChanged, signOut,
+  signInAnonymously, onAuthStateChanged, signOut, signInWithPopup, GoogleAuthProvider,
   doc, getDoc, getDocs, collection, query, where, writeBatch,
   serverTimestamp, onSnapshot, setDoc, deleteDoc, Bytes
 } from './firebase.js';
 import * as C from './comun.js';
 
-const vistas = ['cargando', 'v-instalar', 'v-solicitar', 'v-esperando', 'v-revocado', 'v-principal'];
+const vistas = ['cargando', 'v-inicio', 'v-instalar', 'v-solicitar', 'v-esperando', 'v-revocado', 'v-principal'];
 function mostrar(id) { vistas.forEach(v => C.$('#' + v).classList.toggle('oculto', v !== id)); }
 
 let fb;
@@ -108,36 +122,67 @@ try { omitir = localStorage.getItem('omitirInstalar') === '1'; } catch (_) {}
 
 C.sincronizarHora();
 
-if (esIOS && !instalada && !omitir) {
-  mostrar('v-instalar');
-  C.$('#b-omitir').onclick = () => { try { localStorage.setItem('omitirInstalar', '1'); } catch (_) {} arrancar(); };
-} else {
-  arrancar();
-}
-
-// ---------- Sesión anónima + estado del teléfono ----------
+// ---------- Sesión + estado del teléfono ----------
+// Sin sesión: se muestra la pantalla inicial (empleado / supervisor).
+// Sesión anónima: es un teléfono de empleado y sigue su flujo.
+// Sesión de Google: es un supervisor y pasa a su panel.
 let dejarDeEscuchar = null;
 let empleado = null;   // { id, nombre, tarea, sucursal }
 let uid = null;
+let modoEmpleado = false;
 
-function arrancar() {
-  mostrar('cargando');
-  onAuthStateChanged(auth, (user) => {
-    if (dejarDeEscuchar) { dejarDeEscuchar(); dejarDeEscuchar = null; }
-    if (!user) {
-      signInAnonymously(auth).catch(e => { C.$('#cargando').textContent = C.mensajeError(e); });
-      return;
+mostrar('cargando');
+onAuthStateChanged(auth, (user) => {
+  if (dejarDeEscuchar) { dejarDeEscuchar(); dejarDeEscuchar = null; }
+  if (!user) {
+    if (modoEmpleado) {
+      signInAnonymously(auth).catch(e => { C.$('#cargando').textContent = C.mensajeError(e); mostrar('cargando'); });
+    } else {
+      mostrar('v-inicio');
     }
-    uid = user.uid;
-    dejarDeEscuchar = onSnapshot(doc(db, 'dispositivos', uid), (snap) => {
-      if (!snap.exists()) { mostrar('v-solicitar'); return; }
-      const d = snap.data();
-      if (d.estado === 'pendiente') { C.$('#t-codigo').textContent = d.codigo; mostrar('v-esperando'); }
-      else if (d.estado === 'revocado') { mostrar('v-revocado'); }
-      else if (d.estado === 'aprobado') { cargarEmpleado(d.empleadoId); }
-    }, (e) => { C.$('#cargando').textContent = C.mensajeError(e); mostrar('cargando'); });
-  });
+    return;
+  }
+  if (!user.isAnonymous) { location.replace('supervisor.html'); return; }
+  modoEmpleado = true;
+  uid = user.uid;
+  dejarDeEscuchar = onSnapshot(doc(db, 'dispositivos', uid), (snap) => {
+    if (!snap.exists()) { mostrar('v-solicitar'); return; }
+    const d = snap.data();
+    if (d.estado === 'pendiente') { C.$('#t-codigo').textContent = d.codigo; mostrar('v-esperando'); }
+    else if (d.estado === 'revocado') { mostrar('v-revocado'); }
+    else if (d.estado === 'aprobado') { cargarEmpleado(d.empleadoId); }
+  }, (e) => { C.$('#cargando').textContent = C.mensajeError(e); mostrar('cargando'); });
+});
+
+// Ruta 1: empleado (sesión anónima solo después de elegir esta opción)
+function entrarComoEmpleado() {
+  modoEmpleado = true;
+  mostrar('cargando');
+  signInAnonymously(auth).catch(e => { C.$('#cargando').textContent = C.mensajeError(e); });
 }
+C.$('#b-soy-empleado').onclick = () => {
+  if (esIOS && !instalada && !omitir) { mostrar('v-instalar'); return; }
+  entrarComoEmpleado();
+};
+C.$('#b-omitir').onclick = () => {
+  try { localStorage.setItem('omitirInstalar', '1'); } catch (_) {}
+  omitir = true;
+  entrarComoEmpleado();
+};
+
+// Ruta 2: supervisor (Google). Al entrar, onAuthStateChanged lo lleva a su panel.
+C.$('#b-soy-supervisor').onclick = async () => {
+  const b = C.$('#b-soy-supervisor'); b.disabled = true;
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (e) { C.aviso(C.mensajeError(e), 'error'); }
+  b.disabled = false;
+};
+
+// Regresar a la pantalla inicial antes de pedir autorización.
+C.$('#b-volver-inicio').onclick = async () => {
+  modoEmpleado = false;
+  await signOut(auth);
+};
 
 C.$('#b-solicitar').onclick = async () => {
   const nombre = C.$('#i-nombre').value.trim();
